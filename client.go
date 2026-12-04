@@ -29,8 +29,10 @@ const (
 )
 
 var (
-	ErrReconnecting    = errors.New("reconnecting, retry later")
-	ErrResponseTimeout = errors.New("response timeout")
+	ErrReconnecting      = errors.New("reconnecting, retry later")
+	ErrResponseTimeout   = errors.New("response timeout")
+	errIdleReadTimeout   = fmt.Errorf("waiting for next message: %w", os.ErrDeadlineExceeded)
+	errInvalidFIXMessage = errors.New("invalid FIX message")
 )
 
 // responseResult 将正常响应和 Reject 统一送入同一个请求等待通道。
@@ -430,63 +432,35 @@ func (c *Client) UtilClosed(ctx context.Context) {
 func (c *Client) handlingMessage(ctx context.Context) {
 	defer close(c.closed)
 
-	readTimeout := 0
+	probeSent := false
 	for {
-		// readIncomingMessage 根据连接模式读取文本 FIX 或一个完整 SBE frame。
 		inbound, err := c.readIncomingMessage()
-		if err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.EOF) {
-				g.Log().Warningf(ctx, "BinanceFixClient %s: read message timeout", c.config.ClientName)
-				readTimeout++
-				// 第一次超时发送 TestRequest；连续超时说明连接失效，需要重连。
-				if readTimeout > 1 {
-					if c.reconnecting(ctx) {
-						g.Log().Infof(ctx, "BinanceFixClient %s: stop handling message", c.config.ClientName)
-						return
-					}
-					if c.resubscribing(ctx) {
-						g.Log().Infof(ctx, "BinanceFixClient %s: stop handling message", c.config.ClientName)
-						return
-					}
-					readTimeout = 0
+		reconnect := false
+		switch {
+		case err == nil:
+			reconnect, err = c.dispatchInboundMessage(ctx, inbound)
+			if err != nil {
+				g.Log().Errorf(ctx, "BinanceFixClient %s: dispatch message error: %v", c.config.ClientName, err)
+			}
+		case errors.Is(err, errInvalidFIXMessage):
+			// 已读完整帧，可以从下一条消息继续。
+			g.Log().Warningf(ctx, "BinanceFixClient %s: read message error: %v", c.config.ClientName, err)
+		default:
+			if errors.Is(err, errIdleReadTimeout) && !probeSent {
+				g.Log().Warningf(ctx, "BinanceFixClient %s: read message timeout, sending TestRequest", c.config.ClientName)
+				if err = c.sendTestReq(); err == nil {
+					probeSent = true
 					continue
 				}
-				// 第一次读超时主动探测连接，等待下一个周期确认是否失效。
-				if err = c.sendTestReq(); err != nil {
-					g.Log().Errorf(ctx, "BinanceFixClient %s: send test request error: %v", c.config.ClientName, err)
-				}
-			} else {
-				readTimeout = 0
-				g.Log().Warningf(ctx, "BinanceFixClient %s: read message error: %v", c.config.ClientName, err)
-				// SBE 的 SOFH 提供 frame 边界；读取或解码失败后无法保证 reader
-				// 仍对齐下一条 frame，因此重新建立会话并恢复行情订阅。
-				if encodingModeUsesSBEResponses(c.config.EncodingMode) {
-					if c.reconnecting(ctx) {
-						return
-					}
-					if c.resubscribing(ctx) {
-						return
-					}
-				}
+				err = fmt.Errorf("send TestRequest: %w", err)
 			}
-			continue
-		} else {
-			readTimeout = 0
+			g.Log().Warningf(ctx, "BinanceFixClient %s: reconnecting after session error: %v", c.config.ClientName, err)
+			reconnect = true
 		}
-
-		// dispatchInboundMessage 返回 reconnect=true 表示服务器要求结束当前会话。
-		reconnect, err := c.dispatchInboundMessage(ctx, inbound)
-		if err != nil {
-			g.Log().Errorf(ctx, "BinanceFixClient %s: dispatch message error: %v", c.config.ClientName, err)
-			continue
-		}
-
+		probeSent = false
 		if reconnect {
 			// 先重新建立并登录会话，再恢复所有已保存的行情订阅。
-			if c.reconnecting(ctx) {
-				return
-			}
-			if c.resubscribing(ctx) {
+			if c.reconnecting(ctx) || c.resubscribing(ctx) {
 				return
 			}
 		}
@@ -1276,10 +1250,17 @@ func (c *Client) writeBytes(data []byte) error {
 }
 
 func (c *Client) readIncomingMessage() (*inboundMessage, error) {
-	if encodingModeUsesSBEResponses(c.config.EncodingMode) {
-		if err := c.conn.SetReadDeadline(time.Now().Add(c.config.HeartbeatInterval)); err != nil {
-			return nil, fmt.Errorf("failed to set read deadline: %w", err)
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.config.HeartbeatInterval)); err != nil {
+		return nil, fmt.Errorf("failed to set read deadline: %w", err)
+	}
+	// 仅在帧开始前探测空闲超时；读取半帧后超时已无法从下一条消息继续。
+	if _, err := c.reader.Peek(1); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, errIdleReadTimeout
 		}
+		return nil, err
+	}
+	if encodingModeUsesSBEResponses(c.config.EncodingMode) {
 		if c.sbeMarshaller == nil {
 			c.sbeMarshaller = fixsbe.NewSbeGoMarshaller()
 		}
@@ -1290,16 +1271,15 @@ func (c *Client) readIncomingMessage() (*inboundMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeFIXInboundMessage(msg)
+	inbound, err := decodeFIXInboundMessage(msg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidFIXMessage, err)
+	}
+	return inbound, nil
 }
 
 // readMessage 先读取 FIX 头部，再根据 BodyLength 精确读取消息体和 CheckSum。
 func (c *Client) readMessage() (*message.Message, error) {
-	// 一个心跳周期内没有任何入站数据时返回超时，由上层执行连接探测。
-	if err := c.conn.SetReadDeadline(time.Now().Add(c.config.HeartbeatInterval)); err != nil {
-		return nil, fmt.Errorf("failed to set read deadline: %w", err)
-	}
-
 	// BeginString 是首个 SOH 分隔字段，可用于快速拒绝非 FIX 4.4 数据。
 	beginStr, err := c.reader.ReadString(message.SOH)
 	if err != nil {
@@ -1330,7 +1310,7 @@ func (c *Client) readMessage() (*message.Message, error) {
 
 	msg, err := message.ParseMessage(beginStr + bodyLenStr + string(buf))
 	if err != nil {
-		return nil, fmt.Errorf("parse FIX message: %w", err)
+		return nil, fmt.Errorf("%w: %w", errInvalidFIXMessage, err)
 	}
 	return msg, nil
 }
