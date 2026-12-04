@@ -96,7 +96,8 @@ var mainCmd = gcmd.Command{
 
 		config := fix.NewClientConfig(apiKey, "EXAMPLE").
 			WithEnableNotify().
-			WithEncodingMode(fix.EncodingModeSBE)
+			// Fix mode实测下来貌似更快
+			WithEncodingMode(fix.EncodingModeFIX)
 		client, subscription, err := fix.NewMarketClient(config)
 		if err != nil {
 			return fmt.Errorf("connect market data client: %w", err)
@@ -164,7 +165,9 @@ var mainCmd = gcmd.Command{
 							g.Log().Infof(ctx, "incremental latency=%s", now.Sub(entry.TransactTime))
 						}
 					} else {
-						g.Log().Infof(ctx, "incremental latency=%s", now.Sub(update.SendingTime))
+						for _, entry := range update.Entries {
+							g.Log().Infof(ctx, "action=%s, px=%g, size=%g, type=%s, symbol=%s, latency=%s", entry.MDUpdateAction, entry.MDEntryPx, entry.MDEntrySize, entry.MDEntryType, entry.Symbol, now.Sub(update.SendingTime))
+						}
 					}
 				}
 			}
